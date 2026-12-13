@@ -1,0 +1,86 @@
+name: Publish Mighty APT repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: GitHub Release tag with the reviewed Nautilus binaries and source
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: mighty-apt-pages
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Download only the assets listed in the reviewed lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          locked_files="$(jq -er '.files | keys[]' defaults/nautilus/pin/lock.json)"
+          mapfile -t names <<< "$locked_files"
+          args=()
+          for name in "${names[@]}"; do
+            args+=(--pattern "$name")
+          done
+          mkdir -p inputs/mighty-nautilus-pin
+          gh release download --repo "$GITHUB_REPOSITORY" --dir inputs/mighty-nautilus-pin "${args[@]}" -- "$RELEASE_TAG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reviewed-nautilus-inputs
+          path: inputs/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: reviewed-nautilus-inputs
+          path: inputs
+      - name: Set up APT repository tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils
+      - name: Verify, index, and sign the repository
+        env:
+          MIGHTY_APT_SIGNING_KEY: ${{ secrets.MIGHTY_APT_SIGNING_KEY }}
+          MIGHTY_APT_SIGNING_PASSPHRASE: ${{ secrets.MIGHTY_APT_SIGNING_PASSPHRASE }}
+          MIGHTY_APT_SIGNING_FINGERPRINT: ${{ vars.MIGHTY_APT_SIGNING_FINGERPRINT }}
+        run: |
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'gpgconf --kill gpg-agent; rm -rf -- "$GNUPGHOME"' EXIT
+          printf '%s\n' "$MIGHTY_APT_SIGNING_KEY" | gpg --batch --import
+          unset MIGHTY_APT_SIGNING_KEY
+          python3 scripts/build-apt-repository.py --inputs inputs --output apt \
+            --fingerprint "$MIGHTY_APT_SIGNING_FINGERPRINT"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: apt
+      - uses: actions/deploy-pages@v4
+        id: deployment
